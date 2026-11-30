@@ -12,10 +12,25 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// DialPreset selects a fixed SSH policy at command-line precedence.
+type DialPreset uint8
+
+const (
+	DialPresetDefault DialPreset = iota
+	// DialPresetBatchAcceptNew keeps normal agent and identity selection.
+	DialPresetBatchAcceptNew
+	// DialPresetBatchAcceptNewCapturedAgent uses Sources.AgentSocket literally
+	// and allows agent identities beyond configured identity files.
+	DialPresetBatchAcceptNewCapturedAgent
+)
+
 // DialOptions supplies a connection's authority and authentication explicitly.
 // Dial never reads the process environment. The caller must not mutate options
 // or authentication backing data during Dial. The returned client is caller-owned.
 type DialOptions struct {
+	// Preset is selected before Resolve. The batch presets require the built-in
+	// authentication and host-key verification owners.
+	Preset           DialPreset
 	passwordCallback func() (string, error)
 	Interaction      Interaction
 	interaction      *interactionOwner
@@ -68,7 +83,9 @@ func Dial(ctx context.Context, options DialOptions) (*ssh.Client, error) {
 			return nil, err
 		}
 	}
-	if options.HostKeyCallback != nil {
+	// Interactive verification may pause the handshake deadline. The batch
+	// preset uses the trust owner directly and keeps that deadline armed.
+	if options.HostKeyCallback != nil && options.Preset == DialPresetDefault {
 		callback := options.HostKeyCallback
 		options.HostKeyCallback = func(host string, remote net.Addr, key ssh.PublicKey) error {
 			return options.interaction.run(ctx, func() error { return callback(host, remote, key) })

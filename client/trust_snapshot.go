@@ -27,7 +27,7 @@ type sshTrustPattern struct {
 	negative   bool
 }
 
-func trustSnapshot(ctx context.Context, paths []string, lookup string) (ssh.HostKeyCallback, error) {
+func trustSnapshot(ctx context.Context, paths []string, lookup trustHost) (ssh.HostKeyCallback, error) {
 	var entries []sshTrustEntry
 	total := 0
 	for _, path := range paths {
@@ -70,7 +70,7 @@ func trustSnapshot(ctx context.Context, paths []string, lookup string) (ssh.Host
 			}
 			entry := sshTrustEntry{marker: marker, key: knownhosts.KnownKey{Key: key, Filename: path, Line: index + 1}}
 			for _, host := range hosts {
-				pattern, err := parseSSHTrustPattern(host)
+				pattern, err := parseSSHTrustPattern(host, lookup.alias != "")
 				if err != nil {
 					return nil, fmt.Errorf("ssh client: trust parse: %w", err)
 				}
@@ -88,11 +88,11 @@ func trustSnapshot(ctx context.Context, paths []string, lookup string) (ssh.Host
 		}
 	}
 	checker := &ssh.CertChecker{
-		IsHostAuthority: func(key ssh.PublicKey, address string) bool {
+		IsHostAuthority: func(key ssh.PublicKey, _ string) bool {
 			work := 1 << 20
 			for _, entry := range entries {
 				if entry.marker == "cert-authority" && bytes.Equal(entry.key.Key.Marshal(), key.Marshal()) {
-					yes, err := entry.matches(address, &work)
+					yes, err := entry.matches(lookup, &work)
 					if err != nil {
 						return false
 					}
@@ -108,7 +108,7 @@ func trustSnapshot(ctx context.Context, paths []string, lookup string) (ssh.Host
 			_, caRevoked := revoked[sshPlainKey(cert.SignatureKey)]
 			return keyRevoked || caRevoked
 		},
-		HostKeyFallback: func(address string, _ net.Addr, key ssh.PublicKey) error {
+		HostKeyFallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			if record, set := revoked[sshPlainKey(key)]; set {
 				return &knownhosts.RevokedError{Revoked: record}
 			}
@@ -118,7 +118,7 @@ func trustSnapshot(ctx context.Context, paths []string, lookup string) (ssh.Host
 				if entry.marker == "revoked" {
 					continue
 				}
-				yes, err := entry.matches(address, &work)
+				yes, err := entry.matches(lookup, &work)
 				if err != nil {
 					return err
 				}
@@ -134,7 +134,18 @@ func trustSnapshot(ctx context.Context, paths []string, lookup string) (ssh.Host
 		},
 	}
 	return func(_ string, remote net.Addr, key ssh.PublicKey) error {
-		return checker.CheckHostKey(lookup, remote, key)
+		if cert, ok := key.(*ssh.Certificate); ok && lookup.alias != "" {
+			// CheckHostKey splits a transport address to get the principal.
+			// An explicit alias supplies both the trust name and the principal.
+			if cert.CertType != ssh.HostCert {
+				return fmt.Errorf("ssh: certificate presented as a host key has type %d", cert.CertType)
+			}
+			if !checker.IsHostAuthority(cert.SignatureKey, lookup.alias) {
+				return fmt.Errorf("ssh: no authorities for hostname: %v", lookup.alias)
+			}
+			return checker.CheckCert(lookup.alias, cert)
+		}
+		return checker.CheckHostKey(lookup.address, remote, key)
 	}, nil
 }
 func sshPlainKey(key ssh.PublicKey) string {
@@ -143,7 +154,7 @@ func sshPlainKey(key ssh.PublicKey) string {
 	}
 	return string(key.Marshal())
 }
-func parseSSHTrustPattern(value string) (sshTrustPattern, error) {
+func parseSSHTrustPattern(value string, literalAlias bool) (sshTrustPattern, error) {
 	var out sshTrustPattern
 	if strings.HasPrefix(value, "|") {
 		fields := strings.Split(value, "|")
@@ -166,6 +177,10 @@ func parseSSHTrustPattern(value string) (sshTrustPattern, error) {
 	if value == "" {
 		return out, errors.New("empty SSH hostname pattern")
 	}
+	if literalAlias {
+		out.host = strings.ToLower(value)
+		return out, nil
+	}
 	host, port, err := net.SplitHostPort(value)
 	if err != nil {
 		if strings.HasPrefix(value, "[") {
@@ -176,24 +191,33 @@ func parseSSHTrustPattern(value string) (sshTrustPattern, error) {
 	out.host, out.port = strings.ToLower(host), port
 	return out, nil
 }
-func (entry sshTrustEntry) matches(address string, work *int) (bool, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return false, err
+func (entry sshTrustEntry) matches(lookup trustHost, work *int) (bool, error) {
+	host, port := lookup.alias, ""
+	var err error
+	if host == "" {
+		host, port, err = net.SplitHostPort(lookup.address)
+		if err != nil {
+			return false, err
+		}
 	}
+	addressBytes := len(lookup.address)
+	if lookup.alias != "" {
+		addressBytes = len(lookup.alias)
+	}
+	host = strings.ToLower(host)
 	positive := false
 	for _, pattern := range entry.patterns {
 		matched := false
 		if pattern.hash != nil {
-			*work -= len(address) + len(pattern.salt)
+			*work -= addressBytes + len(pattern.salt)
 			if *work < 0 {
 				return false, errors.New("ssh client: SSH trust matching work limit")
 			}
 			mac := hmac.New(sha1.New, pattern.salt)
-			_, _ = mac.Write([]byte(knownhosts.Normalize(address)))
+			_, _ = mac.Write([]byte(lookup.knownHostsName()))
 			matched = hmac.Equal(mac.Sum(nil), pattern.hash)
 		} else if pattern.port == port {
-			matched, err = sshGlob(pattern.host, strings.ToLower(host), work)
+			matched, err = sshGlob(pattern.host, host, work)
 			if err != nil {
 				return false, err
 			}

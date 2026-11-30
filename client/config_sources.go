@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -34,9 +35,15 @@ func (e *UnsupportedError) Error() string {
 	return "ssh client: unsupported SSH directive: " + e.Directive
 }
 
+const strictAcceptNew = "accept-new"
+
 type resolvedConfig struct {
+	preset                    DialPreset
+	presetHost, presetPort    string
 	only, batch, hash         bool
 	strict, alias, writeTrust string
+	literalAlias              bool
+	capturedAgentSocket       string
 	known                     []string
 	pubkey, password          bool
 	defaults                  bool
@@ -59,13 +66,43 @@ func Resolve(ctx context.Context, o DialOptions) (DialOptions, error) {
 	if err := ctx.Err(); err != nil {
 		return o, err
 	}
+	if o.Preset != DialPresetDefault && (o.Auth != nil || o.HostKeyCallback != nil) {
+		return o, errors.New("ssh client: preset requires built-in authentication and trust")
+	}
 	if o.resolved != nil {
+		if o.Preset != o.resolved.preset {
+			return o, errors.New("ssh client: preset changed after resolution")
+		}
+		if o.Preset != DialPresetDefault && (o.Host != o.resolved.presetHost || o.Port != o.resolved.presetPort) {
+			return o, errors.New("ssh client: preset target changed after resolution")
+		}
+		if socket := o.resolved.capturedAgentSocket; socket != "" && o.Sources.AgentSocket != socket {
+			return o, errors.New("ssh client: captured agent socket changed after resolution")
+		}
 		return o, nil
 	}
 	if o.Host == "" || len(o.Host) > 4096 || len(o.User) > 4096 || strings.ContainsAny(o.Host+o.User, "\x00\r\n") {
 		return o, errors.New("ssh client: invalid target")
 	}
 	r := configReader{ctx: ctx, o: o, scalars: map[string][]string{}, work: 1 << 20, active: true}
+	capturedAgent := o.Preset == DialPresetBatchAcceptNewCapturedAgent
+	switch o.Preset {
+	case DialPresetDefault:
+	case DialPresetBatchAcceptNew, DialPresetBatchAcceptNewCapturedAgent:
+		r.scalars["batchmode"] = []string{"yes"}
+		r.scalars["stricthostkeychecking"] = []string{strictAcceptNew}
+		o.passwordCallback = nil
+	default:
+		return o, errors.New("ssh client: unknown dial preset")
+	}
+	if capturedAgent {
+		socket := o.Sources.AgentSocket
+		if !filepath.IsAbs(socket) || len(socket) > 4096 || strings.ContainsAny(socket, "\x00\r\n") {
+			return o, errors.New("ssh client: preset requires an absolute agent socket path")
+		}
+		r.scalars["identityagent"] = []string{"SSH_AUTH_SOCK"}
+		r.scalars["identitiesonly"] = []string{"no"}
+	}
 	if len(o.Sources.ConfigFiles) > 64 || len(o.IdentityFiles) > 64 {
 		return o, errors.New("ssh client: source count limit")
 	}
@@ -98,6 +135,13 @@ func Resolve(ctx context.Context, o DialOptions) (DialOptions, error) {
 	if o.Port == "" {
 		o.Port = scalar("port", "22")
 	}
+	if o.Preset != DialPresetDefault {
+		port, err := strconv.Atoi(o.Port)
+		if err != nil || port < 1 || port > 65535 {
+			return o, errors.New("ssh client: invalid port")
+		}
+		o.Port = strconv.Itoa(port)
+	}
 	// Expansion sees the original host for HostName, then the resolved host for paths.
 	r.o.User = o.User
 	r.o.Port = o.Port
@@ -106,11 +150,38 @@ func Resolve(ctx context.Context, o DialOptions) (DialOptions, error) {
 	if err != nil {
 		return o, err
 	}
+	if o.Preset != DialPresetDefault {
+		o.Host, err = canonicalPresetHost(o.Host)
+		if err != nil {
+			return o, err
+		}
+	}
 	r.o.Host = o.Host
-	state := &resolvedConfig{only: scalar("identitiesonly", "no") == "yes", batch: scalar("batchmode", "no") == "yes", hash: scalar("hashknownhosts", "no") == "yes", strict: scalar("stricthostkeychecking", "ask"), pubkey: scalar("pubkeyauthentication", "yes") == "yes", password: scalar("passwordauthentication", "yes") == "yes"}
-	state.alias, err = r.expand(scalar("hostkeyalias", o.Host), true)
-	if err != nil {
-		return o, err
+	state := &resolvedConfig{
+		preset:     o.Preset,
+		presetHost: o.Host,
+		presetPort: o.Port,
+		only:       scalar("identitiesonly", "no") == "yes",
+		batch:      scalar("batchmode", "no") == "yes",
+		hash:       scalar("hashknownhosts", "no") == "yes",
+		strict:     scalar("stricthostkeychecking", "ask"),
+		pubkey:     scalar("pubkeyauthentication", "yes") == "yes",
+		password:   scalar("passwordauthentication", "yes") == "yes",
+	}
+	if o.Preset != DialPresetDefault {
+		state.alias = o.Host
+		if alias := r.scalars["hostkeyalias"]; len(alias) != 0 {
+			if err := admitLiteralHostKeyAlias(alias[0]); err != nil {
+				return o, err
+			}
+			state.alias = strings.ToLower(alias[0])
+			state.literalAlias = true
+		}
+	} else {
+		state.alias, err = r.expand(scalar("hostkeyalias", o.Host), true)
+		if err != nil {
+			return o, err
+		}
 	}
 	if o.Timeout == 0 {
 		if v := scalar("connecttimeout", ""); v != "" {
@@ -120,18 +191,38 @@ func Resolve(ctx context.Context, o DialOptions) (DialOptions, error) {
 			}
 		}
 	}
-	if v, ok := r.scalars["identityagent"]; ok {
-		o.Sources.AgentSocket = v[0]
-		if v[0] == "SSH_AUTH_SOCK" {
-			o.Sources.AgentSocket = r.o.Sources.AgentSocket
+	agent := scalar("identityagent", "SSH_AUTH_SOCK")
+	switch {
+	case capturedAgent:
+		state.capturedAgentSocket = o.Sources.AgentSocket
+	case o.Preset == DialPresetBatchAcceptNew && (agent == "SSH_AUTH_SOCK" || agent == "$SSH_AUTH_SOCK"):
+		socket := o.Sources.AgentSocket
+		var prefix string
+		if socket != "" && !filepath.IsAbs(socket) {
+			prefix = o.Sources.Directory
+			if !filepath.IsAbs(prefix) {
+				return o, errors.New("ssh client: absolute source directory is required")
+			}
+			if !os.IsPathSeparator(prefix[len(prefix)-1]) {
+				prefix += string(os.PathSeparator)
+			}
 		}
-	}
-	if o.Sources.AgentSocket == "none" {
-		o.Sources.AgentSocket = ""
-	} else if o.Sources.AgentSocket != "" {
-		o.Sources.AgentSocket, err = r.expand(o.Sources.AgentSocket, false)
-		if err != nil {
-			return o, err
+		if len(prefix)+len(socket) > 4096 || strings.ContainsRune(prefix, 0) || strings.ContainsRune(socket, 0) {
+			return o, errors.New("ssh client: invalid inherited agent socket path")
+		}
+		// Preserve the path bytes so the kernel traverses symlinks before parent steps.
+		o.Sources.AgentSocket = prefix + socket
+	default:
+		if agent != "SSH_AUTH_SOCK" {
+			o.Sources.AgentSocket = agent
+		}
+		if o.Sources.AgentSocket == "none" {
+			o.Sources.AgentSocket = ""
+		} else if o.Sources.AgentSocket != "" {
+			o.Sources.AgentSocket, err = r.expand(o.Sources.AgentSocket, false)
+			if err != nil {
+				return o, err
+			}
 		}
 	}
 	paths := append([]string(nil), o.IdentityFiles...)
@@ -161,6 +252,9 @@ func Resolve(ctx context.Context, o DialOptions) (DialOptions, error) {
 		user := r.scalars["userknownhostsfile"]
 		if user == nil && o.Sources.Home != "" {
 			user = []string{"~/.ssh/known_hosts"}
+			if o.Preset != DialPresetDefault {
+				user = append(user, "~/.ssh/known_hosts2")
+			}
 		}
 		known = append(known, user...)
 		global := r.scalars["globalknownhostsfile"]
@@ -168,6 +262,9 @@ func Resolve(ctx context.Context, o DialOptions) (DialOptions, error) {
 		// as /etc/ssh/ssh_known_hosts is drive-relative there, not absolute.
 		if global == nil && runtime.GOOS != "windows" {
 			global = []string{"/etc/ssh/ssh_known_hosts"}
+			if o.Preset != DialPresetDefault {
+				global = append(global, "/etc/ssh/ssh_known_hosts2")
+			}
 		}
 		known = append(known, global...)
 		if len(user) > 0 && user[0] != "none" {
@@ -223,6 +320,57 @@ func Resolve(ctx context.Context, o DialOptions) (DialOptions, error) {
 	}
 	o.resolved = state
 	return o, nil
+}
+
+// OpenSSH looks up ordinary names using a lowercase DNS name or a
+// numeric address rendered by the system. Refuse numeric forms whose
+// spelling depends on platform parsing or address formatting.
+func canonicalPresetHost(host string) (string, error) {
+	unsupported := &UnsupportedError{"preset host identity"}
+	if host == "" || len(host) > 4096 {
+		return "", unsupported
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" || addr.Is4In6() ||
+			(netip.PrefixFrom(netip.IPv6Unspecified(), 96).Contains(addr) && !addr.IsUnspecified() && !addr.IsLoopback()) {
+			return "", unsupported
+		}
+		return addr.String(), nil
+	}
+	const dnsBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+	if strings.Trim(host, dnsBytes) != "" {
+		return "", unsupported
+	}
+	host = strings.ToLower(host)
+	if isLegacyIPv4Name(host) {
+		return "", unsupported
+	}
+	return host, nil
+}
+
+// The native numeric resolver can interpret all-numeric components as
+// shorthand, octal or hexadecimal IPv4 even if netip rejects the input.
+func isLegacyIPv4Name(host string) bool {
+	for part := range strings.SplitSeq(host, ".") {
+		digits := "0123456789"
+		if strings.HasPrefix(part, "0x") {
+			part = part[2:]
+			digits += "abcdef"
+		}
+		if part == "" || strings.Trim(part, digits) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// A literal alias must fit in one known_hosts host token.
+func admitLiteralHostKeyAlias(alias string) error {
+	if alias == "" || len(alias) > 4096 || strings.ContainsAny(alias, "\x00,*?") || strings.ContainsAny(alias[:1], "#!@|") ||
+		strings.IndexFunc(alias, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+		return errors.New("ssh client: invalid HostKeyAlias")
+	}
+	return nil
 }
 
 func (r *configReader) expand(p string, value bool) (string, error) {
@@ -489,7 +637,8 @@ func (r *configReader) admit() error {
 		}
 		if k == "stricthostkeychecking" {
 			v[0] = strings.ToLower(v[0])
-			if v[0] != "ask" && v[0] != "yes" {
+			presetAcceptsNew := r.o.Preset != DialPresetDefault && v[0] == strictAcceptNew
+			if v[0] != "ask" && v[0] != "yes" && !presetAcceptsNew {
 				return &UnsupportedError{k}
 			}
 		}

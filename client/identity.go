@@ -80,6 +80,7 @@ func prepareAuthentication(ctx context.Context, o DialOptions) ([]ssh.AuthMethod
 				return nil, err
 			}
 			var files []ssh.Signer
+			var unavailable error
 			for _, name := range o.IdentityFiles {
 				if err := ctx.Err(); err != nil {
 					return nil, err
@@ -125,6 +126,12 @@ func prepareAuthentication(ctx context.Context, o DialOptions) ([]ssh.AuthMethod
 				}
 				if pub == nil {
 					signer, err = decryptIdentity(ctx, o, name, data)
+					if o.Preset != DialPresetDefault && errors.Is(err, ErrInteractionRequired) {
+						// A locked identity without a public key cannot be offered.
+						// Keep the refusal if no other admitted signer can proceed.
+						unavailable = err
+						continue
+					}
 					if err != nil {
 						return nil, err
 					}
@@ -133,7 +140,11 @@ func prepareAuthentication(ctx context.Context, o DialOptions) ([]ssh.AuthMethod
 				}
 				files = append(files, &fileSigner{public: pub, data: data, path: name, ctx: ctx, options: o})
 			}
-			return orderedSigners(agentKeys, files, o.resolved.only), nil
+			signers := orderedSigners(agentKeys, files, o.resolved.only)
+			if len(signers) == 0 && unavailable != nil {
+				return nil, unavailable
+			}
+			return signers, nil
 		}))
 	}
 	if o.resolved.password {

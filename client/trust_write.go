@@ -25,7 +25,7 @@ func (e *TrustWriteError) Error() string {
 }
 func (e *TrustWriteError) Unwrap() error { return e.Err }
 
-func saveHostKey(ctx context.Context, o DialOptions, address string, remote net.Addr, key ssh.PublicKey) (result error) {
+func saveHostKey(ctx context.Context, o DialOptions, lookup trustHost, remote net.Addr, key ssh.PublicKey) (result error) {
 	published := false
 	defer func() {
 		if result != nil {
@@ -76,11 +76,11 @@ func saveHostKey(ctx context.Context, o DialOptions, address string, remote net.
 	}
 	// Recheck every selected trust source after locking: another connection may
 	// have trusted or revoked the host while this user was considering the prompt.
-	check, err := trustSnapshot(ctx, o.resolved.known, address)
+	check, err := trustSnapshot(ctx, o.resolved.known, lookup)
 	if err != nil {
 		return err
 	}
-	err = check(address, remote, key)
+	err = check(lookup.address, remote, key)
 	if err == nil {
 		return nil
 	}
@@ -88,11 +88,16 @@ func saveHostKey(ctx context.Context, o DialOptions, address string, remote net.
 	if !errors.As(err, &unknown) || len(unknown.Want) > 0 {
 		return fmt.Errorf("%w: trust changed during confirmation", ErrHostKeyRejected)
 	}
-	host := knownhosts.Normalize(address)
+	host := lookup.knownHostsName()
 	if o.resolved.hash {
 		host = knownhosts.HashHostname(host)
 	}
-	line := []byte(knownhosts.Line([]string{host}, key) + "\n")
+	var line []byte
+	if lookup.alias != "" {
+		line = append([]byte(host+" "), ssh.MarshalAuthorizedKey(key)...)
+	} else {
+		line = []byte(knownhosts.Line([]string{host}, key) + "\n")
+	}
 	if len(raw)+len(line)+1 > 4<<20 {
 		return errors.New("known_hosts byte limit")
 	}
